@@ -29,3 +29,10 @@
 - **Optional Home / Cloud Sync Server (`SyncMode.SERVER_SYNC`):**
   - Power users can optionally pair `server-app` for 24/7 always-on MCP workout queuing (`AppSetting.pending_queued_workout` delivered via `/ws/sync` and `/api/sync/pull`), HA MQTT autodiscovery, and automated daily rotating `VACUUM INTO` backups (`backupService.ts`).
   - Sync uses idempotent UUID `SetLog` ingestion, `MAX(oneRepMaxEst)` / `MAX(maxWeightLb)` PR envelopes, name-based exercise ID remapping, and soft-delete `deletedAt` tombstones, while falling back seamlessly offline whenever the external server is unreachable.
+
+## 7. Attachment Changes Never Reach the Motor Under Load
+- The Tonal cannot detect which attachment is clipped in, so the daemon trusts the last `set_accessory` it received, and `_check_bar_tilt_safety` (§4) only runs while that value is `BAR`. Switching away from `BAR` mid-set would silently disarm the cutout.
+- Clients therefore split attachment changes in two. **Automatic** changes (next routine step, newly selected exercise, starting or finishing a routine, a lifter's default) are held while resistance is engaged and sent on the first telemetry frame with `weight_enabled == false`; a newer change replaces a held one. **Explicit** changes (the lifter tapping an attachment button) are sent at once and drop anything held.
+- The Android Kiosk implements this in `MotorAccessoryGate` (`packages/android-kiosk/.../net/MotorAccessoryGate.kt`, PR #31). The web client implements the same rules in `createAccessoryGate` (`packages/server-app/src/client/src/utils/accessoryGate.ts`), used by `useSwonalState`, which also treats its own engage request as engaged until telemetry says otherwise.
+- After a daemon restart (it boots on `HANDLES`), each client re-sends the attachment the motor had: the Kiosk its gate target, the web client the last attachment the daemon reported.
+- The daemon and the Node server still apply `set_accessory` as received; neither can tell automatic from explicit changes over the wire today.
