@@ -83,6 +83,27 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual(['HANDLES']);
     });
 
+    it('treats a quick second toggle after a disengage as an engage', () => {
+      loaded();
+      sync.toggleRequested(); // disengage
+      sync.toggleRequested(); // tapped again before the idle frame arrived: an engage
+      idle();
+      sync.apply('ROPE');
+      idle();
+      expect(sent).toEqual([]);
+      loaded();
+      idle();
+      expect(sent).toEqual(['ROPE']);
+    });
+
+    it('does not latch a single disengage toggle', () => {
+      loaded();
+      sync.toggleRequested();
+      idle();
+      sync.apply('ROPE');
+      expect(sent).toEqual(['ROPE']);
+    });
+
     it('treats a toggle before any frame as an engage (fail closed)', () => {
       sync.toggleRequested();
       idle();
@@ -168,7 +189,7 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual(['BAR']);
     });
 
-    it('leaves a daemon alone that kept running (a link blip) or that another client already set', () => {
+    it('leaves a daemon alone that another client already set while this one could not see it', () => {
       idle('ROPE');
       sync.daemonStatus(false);
       sync.daemonStatus(true);
@@ -184,19 +205,79 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual([]);
     });
 
-    it('treats the first daemon_status of a new socket as a snapshot, not a restart', () => {
+    it('re-sends a change that never landed when the daemon kept running (a link blip)', () => {
       idle('ROPE');
       sync.daemonStatus(false);
-      sync.socketOpened(); // browser reconnect: the old socket's outage no longer counts
+      sync.apply('BAR'); // the server drops it and echoes a synthetic BAR frame
+      idle('BAR');
+      sync.daemonStatus(true);
+      idle('ROPE'); // the daemon never restarted and is still on what it reported before
+      expect(sent).toEqual(['BAR', 'BAR']);
+    });
+
+    it('restores a change sent into a link the server had not yet noticed was dead', () => {
+      idle('ROPE');
+      sync.apply('BAR'); // daemon_status is still true; the send goes nowhere, no frame reports it
+      expect(sent).toEqual(['BAR']);
+      sync.daemonStatus(false);
       sync.daemonStatus(true);
       idle('HANDLES');
+      expect(sent).toEqual(['BAR', 'BAR']);
+    });
+
+    it('does not let a stale frame repeating the old value overwrite a send not yet reported', () => {
+      idle('ROPE');
+      sync.apply('BAR');
+      idle('ROPE'); // already in flight when BAR was sent
+      sync.daemonStatus(false);
+      sync.daemonStatus(true);
+      idle('HANDLES');
+      expect(sent).toEqual(['BAR', 'BAR']);
+    });
+
+    it('adopts a change another client made, and restores that one after a reboot', () => {
+      sync.apply('ROPE');
+      idle('ROPE');
+      idle('BAR'); // another client picked BAR
+      sync.daemonStatus(false);
+      sync.daemonStatus(true);
+      idle('HANDLES');
+      expect(sent).toEqual(['ROPE', 'BAR']);
+    });
+
+    it('still restores when the browser socket reconnects during the outage', () => {
+      idle('BAR');
+      sync.daemonStatus(false);
+      sync.socketOpened(); // the phone locked and its socket closed
+      sync.daemonStatus(false); // the new socket's snapshot: still down
+      idle('BAR'); // the server's last frame; synthetic while the daemon is down
+      sync.daemonStatus(true);
+      idle('HANDLES');
+      expect(sent).toEqual(['BAR']);
+    });
+
+    it('restores when the daemon came back while the browser was disconnected', () => {
+      idle('BAR');
+      sync.daemonStatus(false);
+      sync.socketOpened();
+      sync.daemonStatus(true); // the new socket's snapshot: the daemon is back
+      idle('HANDLES');
+      expect(sent).toEqual(['BAR']);
+    });
+
+    it('holds a restore on a new socket until its first frame, and leaves a daemon others set alone', () => {
+      idle('ROPE');
+      sync.daemonStatus(false);
+      sync.socketOpened(); // twenty minutes later
+      sync.daemonStatus(true);
+      loaded('BAR'); // a lifter on another client is benching
+      idle('BAR');
       expect(sent).toEqual([]);
     });
 
-    it('does not carry an attachment from an earlier socket into a restore on a new one', () => {
+    it('never restores without an outage seen, e.g. a fresh socket whose first status is connected', () => {
       idle('ROPE');
       sync.socketOpened();
-      sync.daemonStatus(false); // the daemon is down when this socket connects
       sync.daemonStatus(true);
       idle('HANDLES');
       expect(sent).toEqual([]);

@@ -90,4 +90,21 @@ describe('every web set_accessory goes through the gate', () => {
       /createAccessorySync\(\{[^}]*send: \(accessory\) => sendWs\(\{ type: 'set_accessory', accessory \}\)/
     );
   });
+
+  it('wires the hook into the sync controller where its rules need it', () => {
+    const hook = fs.readFileSync(path.join(clientSrc, 'hooks', 'useSwonalState.ts'), 'utf8');
+    const callBefore = (call: string, before: string, within: string) => {
+      const start = hook.indexOf(within);
+      expect(start, within).toBeGreaterThanOrEqual(0);
+      const at = hook.indexOf(call, start);
+      expect(at, `${call} after ${within}`).toBeGreaterThan(start);
+      expect(at, `${call} before ${before}`).toBeLessThan(hook.indexOf(before, start));
+    };
+    callBefore('accessorySync.socketOpened();', 'ws.onmessage', 'ws.onopen = () => {');
+    callBefore('accessorySync.telemetry(frame);', 'autoLogCallbackRef.current(', "if (msg.type === 'telemetry') {");
+    callBefore('accessorySync.daemonStatus(connected);', 'setDaemonConnected(connected);', "msg.type === 'daemon_status'");
+    callBefore('accessorySync.toggleRequested();', "sendWs({ type: 'toggle_weight' })", 'const toggleWeight = useCallback(');
+    callBefore('accessorySync.engageRequested();', "sendWs({ type: enabled ? 'enable_weight'", 'const setWeightEnabled = useCallback(');
+    expect(hook).toContain('now: () => performance.now()');
+  });
 });

@@ -435,7 +435,7 @@ export function useSwonalState() {
     createAccessorySync({
       isSocketOpen: () => wsRef.current?.readyState === WebSocket.OPEN,
       send: (accessory) => sendWs({ type: 'set_accessory', accessory }),
-      now: () => Date.now(),
+      now: () => performance.now(),
     })
   );
 

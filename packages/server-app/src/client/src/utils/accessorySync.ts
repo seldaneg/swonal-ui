@@ -17,17 +17,19 @@ export interface AccessorySyncOptions {
   isSocketOpen(): boolean;
   /** Send a set_accessory message on the socket. */
   send(accessory: AccessoryType): void;
+  /** A monotonic clock in ms (performance.now), so a wall-clock correction cannot bend the latch. */
   now(): number;
 }
 
 /**
  * The web client's attachment rules (DECISIONS.md §7), kept out of the React hook so they can be
  * tested. It wraps the accessory gate and decides, from socket and telemetry events, when an
- * automatic change may reach the motor and when to restore the attachment after a daemon restart.
+ * automatic change may reach the motor and when to restore the attachment after a daemon outage.
  *
  * The hook calls `socketOpened` from `ws.onopen`, `telemetry` at the top of every telemetry frame
  * (before the engage/disengage edge checks and the auto-log), `daemonStatus` for every
- * `daemon_status` message, and `engageRequested` / `toggleRequested` before it sends an engage.
+ * `daemon_status` message, and `engageRequested` / `toggleRequested` before it sends an engage
+ * or a toggle.
  */
 export interface AccessorySync {
   /** A change waiting for resistance to be off, or null. */
@@ -36,36 +38,43 @@ export interface AccessorySync {
   sendNow(accessory: AccessoryType): void;
   /** An automatic change: send it now if resistance is known to be off, otherwise hold it. */
   apply(accessory: AccessoryType): void;
-  /** A new socket opened: nothing is known about the motor until its first frame. */
+  /** A new socket opened: the motor's engage state is unknown until its first frame. */
   socketOpened(): void;
   /** This client is about to send enable_weight. */
   engageRequested(): void;
-  /** This client is about to send toggle_weight (an engage unless it is known to be engaged). */
+  /** This client is about to send toggle_weight. */
   toggleRequested(): void;
   telemetry(frame: Pick<TelemetryFrame, 'weight_enabled' | 'accessory'>): void;
   daemonStatus(connected: boolean): void;
 }
 
 export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
-  // Engage state from the last frame on this socket; null until the first one (hold while unknown).
+  // Per socket. Engage state from the last frame; null until the socket's first one (hold while
+  // unknown). While engageLatchUntil is non-zero, this client's engage request counts as engaged.
   let engaged: boolean | null = null;
-  // While non-zero, this client's own engage request is in flight and counts as engaged.
   let engageLatchUntil = 0;
-  // daemon_status false was seen on this socket and no true since.
-  let daemonDown = false;
-  // daemon_status went false then true on this socket: check the next frame for a rebooted daemon.
-  let restoreArmed = false;
-  // What the motor should be on if the daemon comes back on its boot attachment: what it last
-  // reported while connected, or what this client sent while it was down (the server drops those).
-  let restoreTo: AccessoryType | null = null;
+  // When this client last sent a toggle that no frame has answered yet (0 = none), so a quick second
+  // toggle, which may be an engage, is latched even though the last frame still says engaged.
+  let lastToggleAt = 0;
 
-  const holding = () =>
-    engaged !== false || (engageLatchUntil !== 0 && opts.now() < engageLatchUntil);
+  // For the hook's whole life, across browser sockets, so a reconnect during an outage still restores.
+  // The attachment the motor should be on: the newest of what this client sent (even into a dead
+  // link, which the server drops or which never arrives) and a change the daemon reported.
+  let wanted: AccessoryType | null = null;
+  // What the daemon last reported while known to be connected (synthetic frames from the server
+  // while it is down do not count).
+  let lastReported: AccessoryType | null = null;
+  // daemon_status false seen and no true since; then, true seen and its first frame not yet.
+  let daemonDown = false;
+  let awaitingReturnFrame = false;
+
+  const latchActive = () => engageLatchUntil !== 0 && opts.now() < engageLatchUntil;
+  const holding = () => engaged !== false || latchActive();
 
   const gate = createAccessoryGate(
     () => opts.isSocketOpen() && !holding(),
     (accessory) => {
-      if (daemonDown) restoreTo = accessory;
+      wanted = accessory;
       opts.send(accessory);
     }
   );
@@ -85,43 +94,50 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
       gate.apply(accessory);
     },
     socketOpened() {
-      // Daemon transitions seen on an earlier socket say nothing about this one: the first
-      // daemon_status on a socket is a snapshot. The Kiosk's embedded server only ever sends that
-      // snapshot (and restores the attachment itself), so the web never restores there.
       engaged = null;
       engageLatchUntil = 0;
-      daemonDown = false;
-      restoreArmed = false;
-      restoreTo = null;
+      lastToggleAt = 0;
     },
     engageRequested() {
       latchEngage();
     },
     toggleRequested() {
-      if (engaged !== true) latchEngage();
+      const now = opts.now();
+      const unansweredToggle = lastToggleAt !== 0 && now - lastToggleAt < ENGAGE_LATCH_MS;
+      if (engaged !== true || unansweredToggle) latchEngage();
+      lastToggleAt = now;
     },
     telemetry(frame) {
-      if (frame.weight_enabled || (engageLatchUntil !== 0 && opts.now() >= engageLatchUntil)) {
-        engageLatchUntil = 0;
-      }
+      if (frame.weight_enabled || (engageLatchUntil !== 0 && !latchActive())) engageLatchUntil = 0;
+      if (engaged !== null && frame.weight_enabled !== engaged) lastToggleAt = 0;
       engaged = frame.weight_enabled;
+
       if (!daemonDown) {
-        if (restoreArmed) {
-          restoreArmed = false;
-          // First frame from the reconnected daemon. Only a daemon that rebooted onto its boot
-          // attachment is told the previous one again; one that kept running (a link blip) or that
-          // another client already set reports something else and is left alone. A newer change
-          // still waiting wins over the restore, and goes out on an idle frame below.
+        if (awaitingReturnFrame) {
+          awaitingReturnFrame = false;
+          // First frame after the daemon came back. Re-send what the motor should be on if the
+          // daemon rebooted onto its boot attachment, or is still on what it reported before the
+          // outage (so a change sent meanwhile never landed). A daemon reporting anything else was
+          // set by another client and is left alone. A change still waiting wins: it goes out on an
+          // idle frame below. The restore goes through the gate, so it never lands while engaged.
+          const rebooted = frame.accessory === DAEMON_BOOT_ACCESSORY;
+          const unmoved = frame.accessory === lastReported;
           if (
             gate.pending === null &&
-            restoreTo !== null &&
-            restoreTo !== frame.accessory &&
-            frame.accessory === DAEMON_BOOT_ACCESSORY
+            wanted !== null &&
+            wanted !== frame.accessory &&
+            (rebooted || unmoved)
           ) {
-            gate.apply(restoreTo);
+            gate.apply(wanted);
+          } else if (!rebooted && !unmoved) {
+            wanted = frame.accessory;
           }
+        } else if (frame.accessory !== lastReported) {
+          // The daemon moved: someone (this client or another) set it. A stale frame repeating the
+          // last value does not overwrite a send that has not shown up yet.
+          wanted = frame.accessory;
         }
-        restoreTo = frame.accessory;
+        lastReported = frame.accessory;
       }
       // Resistance is off: send a change held back while engaged. The hook calls this before the
       // disengage edge's auto-log, so a held value never goes out after the next step's change.
@@ -130,10 +146,10 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
     daemonStatus(connected) {
       if (!connected) {
         daemonDown = true;
-        restoreArmed = false;
+        awaitingReturnFrame = false;
       } else if (daemonDown) {
         daemonDown = false;
-        restoreArmed = true;
+        awaitingReturnFrame = true;
       }
     },
   };
