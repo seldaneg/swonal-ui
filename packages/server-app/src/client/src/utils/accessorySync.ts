@@ -67,8 +67,10 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
   // link, which the server drops or which never arrives) and a change the daemon reported.
   let wanted: AccessoryType | null = null;
   // What the daemon last reported while known to be connected (synthetic frames from the server
-  // while it is down do not count).
+  // while it is down do not count), or, on a socket opened during an outage, the server's snapshot.
   let lastReported: AccessoryType | null = null;
+  // The accessory in the previous frame on this socket, real or synthetic.
+  let prevFrameAccessory: AccessoryType | null = null;
   // daemon_status false seen and no true since; then, true seen and its first frame not yet.
   let daemonDown = false;
   let awaitingReturnFrame = false;
@@ -104,6 +106,7 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
       lastToggleAt = 0;
       wanted = null;
       lastReported = null;
+      prevFrameAccessory = null;
       daemonDown = false;
       awaitingReturnFrame = false;
     },
@@ -147,11 +150,16 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
           wanted = frame.accessory;
         }
         lastReported = frame.accessory;
-      } else if (wanted === null) {
-        // A socket that opened during the outage: the server's own latest frame (what the daemon
-        // last reported, or a client sent since) is what the motor should be on when it returns.
-        wanted = frame.accessory;
+      } else {
+        // While the daemon is down the server answers every client's set_accessory with a
+        // synthetic frame, so a change in these frames is the newest pick on any client: take it,
+        // so every client that restores re-sends the same value. On a socket opened during the
+        // outage, the first frame is the server's snapshot of what the daemon last reported (or
+        // was told since): it seeds both.
+        if (frame.accessory !== prevFrameAccessory) wanted = frame.accessory;
+        if (lastReported === null) lastReported = frame.accessory;
       }
+      prevFrameAccessory = frame.accessory;
       // Resistance is off: send a change held back while engaged. The hook calls this before the
       // disengage edge's auto-log, so a held value never goes out after the next step's change.
       gate.flush();

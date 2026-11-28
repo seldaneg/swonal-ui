@@ -256,6 +256,33 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual(['BAR']);
     });
 
+    it("takes another client's pick made during the outage, so every restoring client agrees", () => {
+      const other: AccessoryType[] = [];
+      const b = createAccessorySync({ isSocketOpen: () => true, send: (a) => other.push(a), now: () => clock });
+      b.socketOpened();
+      for (const c of [sync, b]) c.telemetry({ weight_enabled: false, accessory: 'ROPE' });
+      for (const c of [sync, b]) c.daemonStatus(false);
+      b.sendNow('BAR'); // the server drops it and broadcasts a synthetic BAR frame to everyone
+      for (const c of [sync, b]) c.telemetry({ weight_enabled: false, accessory: 'BAR' });
+      for (const c of [sync, b]) c.daemonStatus(true);
+      for (const c of [sync, b]) c.telemetry({ weight_enabled: false, accessory: 'HANDLES' });
+      expect(sent).toEqual(['BAR']);
+      expect(other).toEqual(['BAR', 'BAR']);
+    });
+
+    it('re-sends a change made on a socket opened during a link blip when the daemon kept running', () => {
+      idle('ROPE');
+      sync.daemonStatus(false);
+      sync.socketOpened();
+      sync.daemonStatus(false);
+      idle('ROPE'); // the server's snapshot: what the daemon last reported
+      sync.apply('BAR');
+      idle('BAR'); // synthetic
+      sync.daemonStatus(true);
+      idle('ROPE'); // the daemon never restarted
+      expect(sent).toEqual(['BAR', 'BAR']);
+    });
+
     it('does not restore an outage it did not see end on the same socket', () => {
       idle('BAR');
       sync.daemonStatus(false);
