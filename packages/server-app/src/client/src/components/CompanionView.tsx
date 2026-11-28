@@ -1834,7 +1834,8 @@ export const CompanionView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }
                                 />
                               </label>
                               <label className="flex flex-col gap-1">
-                                <span className="opacity-65">{activeUnit}</span>
+                                {/* AUTO (kiosk Auto-Adjust): the kiosk picks the starting weight; typing a weight makes it fixed */}
+                                <span className="opacity-65">{item.autoWeight ? `AUTO (${activeUnit})` : activeUnit}</span>
                                 <input
                                   type="number"
                                   min={activeUnit === 'KG' ? 2.5 : 5}
@@ -1847,7 +1848,7 @@ export const CompanionView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }
                                       activeUnit === 'KG'
                                         ? Math.min(200, Math.max(5, Math.round(val * KG_TO_LB * 2) / 2))
                                         : Math.min(200, Math.max(5, val));
-                                    updateBlockItem(bIdx, iIdx, { targetWeightLb: lb });
+                                    updateBlockItem(bIdx, iIdx, { targetWeightLb: lb, autoWeight: false });
                                   }}
                                   className="elevated-pill px-2 py-1.5 rounded-lg font-mono"
                                 />

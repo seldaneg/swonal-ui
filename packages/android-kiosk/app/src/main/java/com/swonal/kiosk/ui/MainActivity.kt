@@ -1194,7 +1194,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val overload = ui.overloadSuggestion
-        if (overload != null && overload.ready) {
+        // In a routine with Auto-Adjust ON, the adjustment already handles progression and the older +5 lb hint
+        // could contradict it; Free Lift has no adjustment, so the hint stays there
+        val routineAutoAdjust = ui.autoAdjustWeights && ui.currentStep != null
+        if (overload != null && overload.ready && !routineAutoAdjust) {
             binding.overloadReadyPill.visibility = View.VISIBLE
             val bump = Units.formatCompactWeight(overload.recommendedBumpLb, ui.activeUnit)
             binding.tvOverloadReady.text = "+$bump ${ui.activeUnit} Ready"
@@ -1444,7 +1447,8 @@ class MainActivity : AppCompatActivity() {
     private fun renderAccessoryButtonsIfChanged(activeAccessory: String) {
         val ui = app.repository.uiStateFlow.value
         val exId = ui.activeExercise?.id.orEmpty()
-        val targetAcc = ui.activeExercise?.accessory?.uppercase(Locale.US) ?: "HANDLES"
+        val targetAcc = (ui.rememberedAccessoryByExercise[exId] ?: ui.activeExercise?.accessory)
+            ?.uppercase(Locale.US) ?: "HANDLES"
         val norm = activeAccessory.uppercase(Locale.US)
         val isConfirmed = confirmedAccessoryExerciseId == exId && confirmedAccessoryName == targetAcc
         val cacheKey = "$exId|$targetAcc|$norm|$isConfirmed"
