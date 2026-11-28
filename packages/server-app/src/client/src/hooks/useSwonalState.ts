@@ -24,7 +24,7 @@ import {
   WorkoutTemplate,
 } from '../types';
 import { resolveAccessory } from '../utils/accessories';
-import { createAccessoryGate } from '../utils/accessoryGate';
+import { createAccessorySync } from '../utils/accessorySync';
 import { soundEngine } from '../utils/soundEngine';
 import { hexToRgba, WeightUnit } from '../utils/units';
 import { nextFreeLiftExercise } from '../utils/freeLiftNavigation';
@@ -271,14 +271,6 @@ export function useSwonalState() {
   const wsRef = useRef<WebSocket | null>(null);
   const prevRepCountRef = useRef<number>(0);
   const prevWeightEnabledRef = useRef<boolean>(false);
-  // Latest weight_enabled seen on the socket. Written at the top of every telemetry frame (before
-  // the edge checks) and set early when this hook asks to engage, so the accessory gate never
-  // reads React state that lags a render behind.
-  const weightEnabledRef = useRef<boolean>(false);
-  // The attachment the daemon last reported while connected, and whether we saw it go away:
-  // the daemon boots on HANDLES, so after a restart it is told this attachment again.
-  const lastMotorAccessoryRef = useRef<AccessoryType | null>(null);
-  const daemonWasDownRef = useRef<boolean>(false);
   const prevCountdownTickRef = useRef<number>(0);
   const autoLogCallbackRef = useRef<(reps: number) => void>(() => {});
   const telemetryRef = useRef<TelemetryFrame>(DEFAULT_TELEMETRY);
@@ -435,14 +427,16 @@ export function useSwonalState() {
     }
   }, []);
 
-  // Automatic attachment changes wait while resistance is engaged (or the socket is down) and go
-  // out on the next idle telemetry frame; explicit lifter picks use sendNow. Stable for the hook's
-  // life, so the socket effect (deps []) can call it.
-  const [accessoryGate] = useState(() =>
-    createAccessoryGate(
-      () => wsRef.current?.readyState === WebSocket.OPEN && !weightEnabledRef.current,
-      (accessory) => sendWs({ type: 'set_accessory', accessory })
-    )
+  // Automatic attachment changes (apply) wait while resistance is engaged, or not yet known to be
+  // off, and go out on the next idle telemetry frame; explicit lifter picks use sendNow. It reads
+  // engage state from the socket, never from React state that lags a render behind. Stable for the
+  // hook's life (sendWs has no deps), so the socket effect (deps []) can call it.
+  const [accessorySync] = useState(() =>
+    createAccessorySync({
+      isSocketOpen: () => wsRef.current?.readyState === WebSocket.OPEN,
+      send: (accessory) => sendWs({ type: 'set_accessory', accessory }),
+      now: () => Date.now(),
+    })
   );
 
   const refreshBootstrap = useCallback(async () => {
@@ -610,6 +604,7 @@ export function useSwonalState() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        accessorySync.socketOpened();
         setWsConnected(true);
         ws.send(JSON.stringify({ type: 'ping' }));
         pingTimer = setInterval(() => {
@@ -624,12 +619,9 @@ export function useSwonalState() {
           const msg = JSON.parse(event.data);
           if (msg.type === 'telemetry') {
             const frame = msg as TelemetryFrame;
-            weightEnabledRef.current = frame.weight_enabled;
-            if (!daemonWasDownRef.current) lastMotorAccessoryRef.current = frame.accessory;
-            // Resistance is off: send an automatic attachment change held back while engaged.
-            // Runs before the disengage edge's auto-log below (as the Kiosk does), so a held-back
-            // value can never go out after the auto-log's next-step change.
-            if (!frame.weight_enabled) accessoryGate.flush();
+            // Before the disengage edge's auto-log below (as the Kiosk does): an attachment change
+            // held back while engaged goes out first, never after the auto-log's next-step change.
+            accessorySync.telemetry(frame);
             if (frame.weight_enabled && !prevWeightEnabledRef.current) {
               soundEngine.playWeightEngage();
             } else if (!frame.weight_enabled && prevWeightEnabledRef.current) {
@@ -701,15 +693,9 @@ export function useSwonalState() {
             }
           } else if (msg.type === 'daemon_status') {
             const connected = Boolean(msg.connected);
-            if (!connected) {
-              daemonWasDownRef.current = true;
-            } else if (daemonWasDownRef.current) {
-              daemonWasDownRef.current = false;
-              // The daemon came back and boots on HANDLES: tell it the attachment it had, unless a
-              // newer change is already waiting (that one goes out on the next idle frame instead).
-              const last = lastMotorAccessoryRef.current;
-              if (last && accessoryGate.pending === null) accessoryGate.apply(last);
-            }
+            // After a daemon restart (it boots on HANDLES) the next frame decides whether to re-send
+            // the attachment it had.
+            accessorySync.daemonStatus(connected);
             setDaemonConnected(connected);
           } else if (msg.type === 'session_state') {
             setSessionState(msg.state);
@@ -786,15 +772,16 @@ export function useSwonalState() {
 
   const toggleWeight = useCallback(() => {
     setSafetyEvent(null);
-    // A toggle from idle engages: hold automatic attachment changes from now, not from the next frame.
-    if (!weightEnabledRef.current) weightEnabledRef.current = true;
+    // A toggle from idle engages: hold automatic attachment changes from now until telemetry shows
+    // the engage (or it times out), not just until the next idle frame already in flight.
+    accessorySync.toggleRequested();
     sendWs({ type: 'toggle_weight' });
   }, [sendWs]);
 
   const setWeightEnabled = useCallback(
     (enabled: boolean) => {
       setSafetyEvent(null);
-      if (enabled) weightEnabledRef.current = true;
+      if (enabled) accessorySync.engageRequested();
       sendWs({ type: enabled ? 'enable_weight' : 'disable_weight' });
     },
     [sendWs]
@@ -811,9 +798,9 @@ export function useSwonalState() {
   const setAccessory = useCallback(
     (accessory: AccessoryType) => {
       // The lifter picked it: applies at once and replaces any automatic change still waiting.
-      accessoryGate.sendNow(accessory);
+      accessorySync.sendNow(accessory);
     },
-    [accessoryGate]
+    [accessorySync]
   );
 
   const alignMockArmsToExercise = useCallback(
@@ -912,14 +899,14 @@ export function useSwonalState() {
       setRoutineSteps([]);
       setCurrentStepIdx(0);
       setSelectedExerciseId(exercise.id);
-      accessoryGate.apply(exercise.accessory);
+      accessorySync.apply(exercise.accessory);
       const pr = personalRecords.find((p) => p.exerciseId === exercise.id);
       if (pr) {
         const suggested = Math.max(5, Math.min(200, Math.round((pr.maxWeightLb * 0.85) / 5) * 5));
         setWeight(suggested, 'standard', 0);
       }
     },
-    [personalRecords, setWeight, accessoryGate]
+    [personalRecords, setWeight, accessorySync]
   );
 
   const startWorkoutTemplate = useCallback(
@@ -948,13 +935,13 @@ export function useSwonalState() {
         setSelectedExerciseId(firstStep.exerciseId);
         const ex = exercises.find((e) => e.id === firstStep.exerciseId);
         if (ex) {
-          accessoryGate.apply(resolveAccessory(ex.accessory, firstStep.accessory));
+          accessorySync.apply(resolveAccessory(ex.accessory, firstStep.accessory));
         }
         setWeight(firstStep.targetWeightLb, firstStep.mode, firstStep.modifierPct);
         sendWs({ type: 'reset_reps' });
       }
     },
-    [activeUser?.id, exercises, sendWs, setWeight, accessoryGate]
+    [activeUser?.id, exercises, sendWs, setWeight, accessorySync]
   );
 
   const logCompletedSet = useCallback(
@@ -1039,7 +1026,7 @@ export function useSwonalState() {
           // left alone then, because the server already set the rotated lifter's weight.
           const ex = exercises.find((e) => e.id === nextStep.exerciseId);
           if (ex) {
-            accessoryGate.apply(resolveAccessory(ex.accessory, nextStep.accessory));
+            accessorySync.apply(resolveAccessory(ex.accessory, nextStep.accessory));
           }
           if (!result.partnerRotation) {
             setWeight(nextStep.targetWeightLb, nextStep.mode, nextStep.modifierPct);
@@ -1051,7 +1038,7 @@ export function useSwonalState() {
           // Back to a free lift: drop the last routine item's pick for the exercise's own attachment.
           // Sent before the awaited /complete (as in finishActiveWorkout), so an exercise picked
           // while it runs sends its own attachment after this one rather than being overwritten.
-          if (activeExercise) accessoryGate.apply(activeExercise.accessory);
+          if (activeExercise) accessorySync.apply(activeExercise.accessory);
           const completeResp = await fetch(
             `/api/sessions/${encodeURIComponent(sessionId)}/complete`,
             { method: 'POST' }
@@ -1087,7 +1074,7 @@ export function useSwonalState() {
       sendWs,
       setWeight,
       refreshUserHistory,
-      accessoryGate,
+      accessorySync,
     ]
   );
 
@@ -1102,7 +1089,7 @@ export function useSwonalState() {
     // the disable_weight above took effect. A free-lift session keeps whatever attachment the
     // lifter chose.
     if (wasInRoutine && activeExercise) {
-      accessoryGate.apply(activeExercise.accessory);
+      accessorySync.apply(activeExercise.accessory);
     }
     if (sessionId) {
       const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/complete`, {
@@ -1122,7 +1109,7 @@ export function useSwonalState() {
     if (activeUser) {
       await refreshUserHistory(activeUser.id);
     }
-  }, [sessionState.activeSessionId, routineSteps, activeUser, activeExercise, sendWs, refreshUserHistory, accessoryGate]);
+  }, [sessionState.activeSessionId, routineSteps, activeUser, activeExercise, sendWs, refreshUserHistory, accessorySync]);
 
   // Music Controls
   const handleMusicResponse = useCallback(async (resp: Response): Promise<boolean> => {
@@ -1275,7 +1262,7 @@ export function useSwonalState() {
         const step = routineSteps[nextIdx];
         setSelectedExerciseId(step.exerciseId);
         const ex = exercises.find((e) => e.id === step.exerciseId);
-        if (ex) accessoryGate.apply(resolveAccessory(ex.accessory, step.accessory));
+        if (ex) accessorySync.apply(resolveAccessory(ex.accessory, step.accessory));
         setWeight(step.targetWeightLb, step.mode, step.modifierPct);
         return;
       }
@@ -1283,10 +1270,10 @@ export function useSwonalState() {
       const nextEx = nextFreeLiftExercise(exercises, activeExercise?.id ?? null, delta);
       if (nextEx) {
         setSelectedExerciseId(nextEx.id);
-        accessoryGate.apply(nextEx.accessory);
+        accessorySync.apply(nextEx.accessory);
       }
     },
-    [routineSteps, currentStepIdx, exercises, activeExercise, setWeight, accessoryGate]
+    [routineSteps, currentStepIdx, exercises, activeExercise, setWeight, accessorySync]
   );
 
   const toggleSoundMuted = useCallback(() => {

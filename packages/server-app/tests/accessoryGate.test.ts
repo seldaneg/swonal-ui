@@ -69,13 +69,25 @@ describe('accessory gate: automatic attachment changes never land under load', (
   });
 });
 
-describe('useSwonalState routes every set_accessory through the gate', () => {
-  it('has exactly one raw set_accessory send, inside the gate', () => {
-    const src = fs.readFileSync(
-      path.resolve(__dirname, '../src/client/src/hooks/useSwonalState.ts'),
-      'utf8'
+describe('every web set_accessory goes through the gate', () => {
+  const clientSrc = path.resolve(__dirname, '../src/client/src');
+  const sourceFiles = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return sourceFiles(full);
+      return /\.(ts|tsx|js|jsx)$/.test(entry.name) ? [full] : [];
+    });
+
+  it('has exactly one set_accessory literal in the client, the gate send in useSwonalState', () => {
+    const hits = sourceFiles(clientSrc).flatMap((file) => {
+      const count = (fs.readFileSync(file, 'utf8').match(/['"`]set_accessory['"`]/g) || []).length;
+      return Array(count).fill(path.relative(clientSrc, file));
+    });
+    expect(hits).toEqual([path.join('hooks', 'useSwonalState.ts')]);
+
+    const hook = fs.readFileSync(path.join(clientSrc, 'hooks', 'useSwonalState.ts'), 'utf8');
+    expect(hook).toMatch(
+      /createAccessorySync\(\{[^}]*send: \(accessory\) => sendWs\(\{ type: 'set_accessory', accessory \}\)/
     );
-    expect(src.match(/type: 'set_accessory'/g)).toHaveLength(1);
-    expect(src).toContain("createAccessoryGate(");
   });
 });
