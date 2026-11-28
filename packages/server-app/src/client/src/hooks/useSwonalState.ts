@@ -693,8 +693,8 @@ export function useSwonalState() {
             }
           } else if (msg.type === 'daemon_status') {
             const connected = Boolean(msg.connected);
-            // After a daemon restart (it boots on HANDLES) the next frame decides whether to re-send
-            // the attachment it had.
+            // When the daemon is seen going away and coming back on this socket, the next frame
+            // decides whether to re-send the attachment it should be on (accessorySync.ts).
             accessorySync.daemonStatus(connected);
             setDaemonConnected(connected);
           } else if (msg.type === 'session_state') {

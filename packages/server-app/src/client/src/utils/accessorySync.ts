@@ -26,6 +26,12 @@ export interface AccessorySyncOptions {
  * tested. It wraps the accessory gate and decides, from socket and telemetry events, when an
  * automatic change may reach the motor and when to restore the attachment after a daemon outage.
  *
+ * It only ever acts on what the current socket has shown it. A restore needs the daemon to be seen
+ * going away and coming back on the same socket, so its first frame back is fresh; a client that
+ * was disconnected for part of the outage cannot tell a rebooted daemon from one another client has
+ * set since, and leaves it alone. The Kiosk's embedded server only sends daemon_status when a
+ * socket opens, so web clients there never restore (the Kiosk restores the motor itself).
+ *
  * The hook calls `socketOpened` from `ws.onopen`, `telemetry` at the top of every telemetry frame
  * (before the engage/disengage edge checks and the auto-log), `daemonStatus` for every
  * `daemon_status` message, and `engageRequested` / `toggleRequested` before it sends an engage
@@ -49,15 +55,14 @@ export interface AccessorySync {
 }
 
 export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
-  // Per socket. Engage state from the last frame; null until the socket's first one (hold while
-  // unknown). While engageLatchUntil is non-zero, this client's engage request counts as engaged.
+  // All state is per socket (reset in socketOpened).
+  // Engage state from the last frame; null until the socket's first one (hold while unknown).
+  // While engageLatchUntil is non-zero, this client's engage request counts as engaged.
   let engaged: boolean | null = null;
   let engageLatchUntil = 0;
   // When this client last sent a toggle that no frame has answered yet (0 = none), so a quick second
   // toggle, which may be an engage, is latched even though the last frame still says engaged.
   let lastToggleAt = 0;
-
-  // For the hook's whole life, across browser sockets, so a reconnect during an outage still restores.
   // The attachment the motor should be on: the newest of what this client sent (even into a dead
   // link, which the server drops or which never arrives) and a change the daemon reported.
   let wanted: AccessoryType | null = null;
@@ -97,6 +102,10 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
       engaged = null;
       engageLatchUntil = 0;
       lastToggleAt = 0;
+      wanted = null;
+      lastReported = null;
+      daemonDown = false;
+      awaitingReturnFrame = false;
     },
     engageRequested() {
       latchEngage();
@@ -138,6 +147,10 @@ export function createAccessorySync(opts: AccessorySyncOptions): AccessorySync {
           wanted = frame.accessory;
         }
         lastReported = frame.accessory;
+      } else if (wanted === null) {
+        // A socket that opened during the outage: the server's own latest frame (what the daemon
+        // last reported, or a client sent since) is what the motor should be on when it returns.
+        wanted = frame.accessory;
       }
       // Resistance is off: send a change held back while engaged. The hook calls this before the
       // disengage edge's auto-log, so a held value never goes out after the next step's change.

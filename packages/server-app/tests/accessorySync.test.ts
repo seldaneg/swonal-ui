@@ -245,7 +245,7 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual(['ROPE', 'BAR']);
     });
 
-    it('still restores when the browser socket reconnects during the outage', () => {
+    it('restores on a socket opened during the outage, from the server snapshot frame', () => {
       idle('BAR');
       sync.daemonStatus(false);
       sync.socketOpened(); // the phone locked and its socket closed
@@ -256,23 +256,35 @@ describe('accessory sync: when automatic attachment changes reach the motor', ()
       expect(sent).toEqual(['BAR']);
     });
 
-    it('restores when the daemon came back while the browser was disconnected', () => {
+    it('does not restore an outage it did not see end on the same socket', () => {
       idle('BAR');
       sync.daemonStatus(false);
-      sync.socketOpened();
-      sync.daemonStatus(true); // the new socket's snapshot: the daemon is back
-      idle('HANDLES');
-      expect(sent).toEqual(['BAR']);
+      sync.socketOpened(); // reconnects after the daemon is back: when it came back is unknown
+      sync.daemonStatus(true);
+      idle('HANDLES'); // a reboot, or a lifter who picked HANDLES since: cannot tell
+      expect(sent).toEqual([]);
     });
 
-    it('holds a restore on a new socket until its first frame, and leaves a daemon others set alone', () => {
+    it('does not act on an outage seen on an earlier socket, however much later', () => {
       idle('ROPE');
       sync.daemonStatus(false);
       sync.socketOpened(); // twenty minutes later
       sync.daemonStatus(true);
-      loaded('BAR'); // a lifter on another client is benching
-      idle('BAR');
+      loaded('BAR');
+      idle('HANDLES');
       expect(sent).toEqual([]);
+    });
+
+    it("never restores on the Kiosk's embedded server, which only sends daemon_status on connect", () => {
+      sync.daemonStatus(false); // snapshot: this socket opened while the Kiosk's daemon was down
+      idle('BAR');
+      idle('BAR'); // the daemon is back; the Kiosk sends no daemon_status, only frames
+      sync.apply('ROPE');
+      idle('ROPE');
+      sync.socketOpened(); // hours later the phone's Wi-Fi blips
+      sync.daemonStatus(true);
+      idle('HANDLES');
+      expect(sent).toEqual(['ROPE']);
     });
 
     it('never restores without an outage seen, e.g. a fresh socket whose first status is connected', () => {
